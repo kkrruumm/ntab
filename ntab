@@ -1,0 +1,528 @@
+#!/bin/sh
+# throwing it out there that i hated this and hope i never
+# have to interact with this script again
+
+# force default word splitting
+unset IFS
+conf_dir=/etc/net.d # interface configs dir
+run_dir=/run/ntab # state for every if that's up, each gets a dir
+up_all= # set when bringing up everything so noauto files are skipped
+
+warn() { printf '%s\n' "ntab: $*" >&2; }
+
+# is_trusted PATH
+# this will return true if PATH is owned by uid0 and
+# is a dir only writable for root or a file no other users
+# can read or write (files contain psks and wg keys)
+is_trusted() {
+    # ls -ldn is the only portable way i could find to read mode and owner
+    # (stat is different between gnu/busybox/toybox/bsd, naturally)
+    #
+    # globbing is disabled while splitting output into fields, so like
+    # $1=mode $2=links $3=uid ...
+    set -f
+    set -- $(ls -ldn -- "$1" 2>/dev/null)
+    set +f
+
+    # mode is e.g. drwxr-xr-x
+    # chars 5-7 are group rwx, 8-10 other rwx
+    # and an optional trailing . (selinux) is acceptable, +
+    # isn't because an acl may grant access the mode bits don't show
+    case ${1%.} in
+        d????[!w]??[!w]? | -???[!r][!w]?[!r][!w]?) [ "$3" = 0 ] ;;
+        *) false ;;
+    esac
+}
+
+# strip_prefix NAME, prints NAME without its ordering #
+# 20-eth0 -> eth0 for example, only all digit prefixes are stripped
+strip_prefix() {
+    case ${1%%-*} in
+        '' | *[!0-9]* | "$1") printf '%s\n' "$1" ;;
+        *) printf '%s\n' "${1#*-}" ;;
+    esac
+}
+
+# run CMD, what do you think this does
+# a failure is reported and remembered but the rest of the file still runs
+# stdin is /dev/null so nothing eats the list in each()
+run() {
+    "$@" </dev/null || { warn "${iface}: failed: $*"; failed=1; }
+}
+
+# secret VALUE CMD..., this does the same thing as run but VALUE is fed
+# into this on stdin so keys and shit don't end up in argv which would leak them
+secret() {
+    secret_value=$1
+    shift
+    printf '%s\n' "$secret_value" | "$@" || { warn "${iface}: failed: $*"; failed=1; }
+}
+
+# set_proc PATH VALUE, writes to a /proc/sys toggle
+# sysctl turns dots into slashes which breaks shit like eth0.10
+set_proc() {
+    printf '%s\n' "$2" > "$1" || { warn "${iface}: failed: $*"; failed=1; }
+}
+
+# save KEY VALUE, remember something about this interface for down
+# down only ever trusts this, never the file, so an edited file won't confuse it
+save() {
+    printf '%s\n' "$2" > "${state}/${1}"
+}
+
+# each FUNC LIST, call FUNC once for every line of LIST with the line
+# split into words, empty lines and comments get skipped
+each() {
+    while read -r each_line; do
+        case $each_line in
+            '' | '#'*) ;; # empty or comment, skip
+            *) "$1" $each_line ;; # this isn't quoted intentionally, globbing is off
+        esac
+    done <<EOF
+$2
+EOF
+}
+
+# hook NAME, call one of the files hook functions if it has any defined
+# this is userfacing so globbing is turned back on while it runs
+hook() {
+    command -v "$1" >/dev/null 2>&1 || return 0
+    set +f
+    "$1"
+    hook_status=$?
+    set -f
+    [ "$hook_status" = 0 ] || { warn "${iface}: $1 failed"; failed=1; }
+    return "$hook_status"
+}
+
+# load FILE, sources FILE into this subshell
+# all the vars this may set are cleared first so nothing
+# leaks in via the env or from a file prior to this one
+load() {
+    unset iface create parent mac mtu master link_opts down noauto \
+        addr slaac dhcp gateway routes wifi \
+        wg_key wg_port wg_conf wg_peer wg_endpoint wg_allowed wg_keepalive wg_psk wg_table
+    unset -f pre_up post_up pre_down post_down # user funcs
+
+    # a file that fails the vibe check shouldnt be run
+    is_trusted "$1" || { warn "unsafe, skipped: $1 (should be owned by root and chmod 600)"; return 1; }
+    . "$1"
+
+    # same shit for a wg config file, contains sensitive info like keys
+    [ ! "$wg_conf" ] || is_trusted "$wg_conf" ||
+        { warn "unsafe, skipped: $1 (${wg_conf} should be owned by root and chmod 600)"; return 1; }
+
+    # the interface name defaults to the filename minus its ordering number
+    iface=${iface:-$(strip_prefix "${1##*/}")}
+}
+
+# dhcp
+#
+# dhcpcd does v4 and v6 in one process and manages its own pidfile
+# udhcpc needs to be told where to put one
+dhcp_up() {
+    if command -v dhcpcd >/dev/null 2>&1; then
+        run dhcpcd -q -w "$iface"
+        save dhcp dhcpcd
+    elif command -v udhcpc >/dev/null 2>&1; then
+        run udhcpc -b -t 5 -i "$iface" -p "${state}/udhcpc.pid" -s /usr/share/udhcpc/default.script
+        save dhcp udhcpc
+    else
+        warn "${iface}: no dhcp client found"
+        failed=1
+    fi
+}
+
+dhcp_down() {
+    case $(cat "${state}/dhcp") in
+        dhcpcd) run dhcpcd -k "$iface" ;;
+        udhcpc) [ -f "${state}/udhcpc.pid" ] && run kill "$(cat "${state}/udhcpc.pid")" ;;
+    esac
+}
+
+# wifi
+#
+# generate a wpa_supplicant config from $wifi, one "ssid passphrase" per line
+# TODO: at some point iwd/eiwd support really needs to be added to this
+wifi_up() {
+    # the config has hashed keys so only root should be able to read this
+    (umask 077; wpa_conf > "${state}/wpa.conf") ||
+        { warn "${iface}: couldn't write wpa.conf"; failed=1; return; }
+    run wpa_supplicant -B -i "$iface" -c "${state}/wpa.conf" -p "${state}/wpa.pid"
+}
+
+wpa_conf() {
+    # the default socket dir so wpa_cli works without -p
+    printf '%s\n' 'ctrl_interface=/run/wpa_supplicant'
+
+    # earlier lines have higher prio so they win when several are available
+    priority=$(printf '%s\n' "$wifi" | grep -c .)
+    while read -r ssid pass; do
+        case $ssid in '' | '#'*) continue ;; esac
+    
+        printf '%s\n' 'network={'
+        # hex so any byte is fine in an ssid and nothing can break out of quotes
+        printf '    ssid=%s\n' "$(printf '%s' "$ssid" | od -An -v -tx1 | tr -d ' \n')"
+        printf '    scan_ssid=1\n' # also finds hidden networks
+
+        if [ "$pass" ]; then
+            # wpa_passphrase reads the passphrase from stdin when its not given
+            # a password, this echoes back as a #psk= comment, only the hash is kept
+
+            # fuck i hate this
+            psk=$(printf '%s\n' "$pass" | wpa_passphrase "$ssid" |
+                sed -n 's/^[[:space:]]*psk=\([0-9a-f]\{64\}\)$/\1/p')
+            [ "$psk" ] || { warn "${iface}: ${ssid}: bad passphrase or no wpa_passphrase"; return 1; }
+            printf '    psk=%s\n' "$psk"
+        else
+            printf '    key_mgmt=NONE\n'
+        fi
+        printf '    priority=%s\n}\n' "$priority"
+        priority=$((priority - 1))
+    done << EOF
+$wifi
+EOF
+}
+
+wg_up() {
+    [ "$wg_conf" ] && run wg setconf "$iface" "$wg_conf"
+    [ "$wg_key" ] && secret "$wg_key" wg set "$iface" private-key /dev/stdin
+    [ "$wg_port" ] && run wg set "$iface" listen-port "$wg_port"
+    [ "$wg_peer" ] || return 0
+    run wg set "$iface" peer "$wg_peer" \
+        ${wg_endpoint:+endpoint "$wg_endpoint"} \
+        ${wg_allowed:+allowed-ips "$(printf '%s' "$wg_allowed" | tr -d ' ')"} \
+        ${wg_keepalive:+persistent-keepalive "$wg_keepalive"}
+    [ "$wg_psk" ] && secret "$wg_psk" wg set "$iface" peer "$wg_peer" preshared-key /dev/stdin
+    return 0
+}
+
+# wg_table, full tunnel routing
+#
+# a default route out through a tunnel also matches the tunnels own
+# packets to the peer endpoint which creates a routing loop
+#
+# pinning a host route to the endpoint works until the gateway changes, so
+# instead wg marks the packets it sends itself and the rules sort on the mark:
+#
+#   prio+0  table main suppress_prefixlength 0
+#           specific routes in main still win, lan and link local don't
+#           get tunneled, only mains default is ignored
+#
+#   prio+1  fwmark N table main
+#           wgs traffic keeps using the real default route,
+#           whatever that is
+#
+#   prio+2  table N
+#           everything else goes through the tunnel
+#
+# the way wg-quick does this is writing the middle two as a single inverted rule,
+# "not fwmark N table N"; busyboxs ip doesnt have "not" so it's split, works on both
+# iproute2 and busybox ip
+#
+# every gateway and route of this interface goes into table N
+#
+# _fuck_
+table_up() {
+    # ip rule is an optional busybox feature via CONFIG_FEATURE_IP_RULE
+    # and may be turned off; failing here stops the whole file, a
+    # default route meant for the tunnel table should never be able to
+    # fall back into main (creates a loop)
+    if ! ip rule list >/dev/null 2>&1; then
+        warn "${iface}: your ip implementation has no policy routing, busybox needs FEATURE_IP_RULE"
+        return 1
+    fi
+
+    table=$wg_table
+    [ "$table" = auto ] && table=$(free_table)
+    case $table in
+        '' | *[!0-9]*) warn "${iface}: wg_table wants a table number or auto"; return 1 ;;
+    esac
+    [ "$table" -ge 1 ] && [ "$table" -le 1023 ] ||
+        warn "${iface} table $table is out of range for busybox ip (1-1023)"
+
+    prio=$(rule_prio "$table")
+    run wg set "$iface" fwmark "$table"
+
+    # rp_filter does its reverse path lookup without the fwmark, see mangle_up
+    set_proc /proc/sys/net/ipv4/conf/all/src_valid_mark 1
+    mangle_up
+
+    for family in -4 -6; do
+        run ip $family rule add priority "$prio" table main suppress_prefixlength 0
+        run ip $family rule add priority "$((prio + 1))" fwmark "$table" table main
+        run ip $family rule add priority "$((prio + 2))" table "$table"
+    done
+    save table "$table"
+}
+
+# rules outlive the link unlike routes in the table
+# so we have to discard those explicitly
+table_down() {
+    table=$(cat "${state}/table")
+    prio=$(rule_prio "$table")
+    mangle_down
+    for family in -4 -6; do
+        run ip $family rule del priority "$((prio + 2))"
+        run ip $family rule del priority "$((prio + 1))"
+        run ip $family rule del priority "$prio"
+        run ip $family route flush table "$table"
+    done
+}
+
+# rule_prio TABLE
+# explicit prioritization, busybox doesnt give these out in a descending order
+# the way iproute2 does and deleting by prio later is unambiguous
+rule_prio() {
+    printf '%s\n' "$((32000 + 3 * ($1 % 256)))"
+}
+
+# free_table, print the lowest routing table with no routes in it
+# busyboxs ip caps table ids at 1023 and tables above 255 need RTA_TABLE,
+# so stay under both (51820 which is what wg-quick does isnt always usable)
+free_table() {
+    free=1
+    while [ "$free" -lt 252 ]; do
+        [ -z "$(ip -4 route show table "$free" 2>/dev/null)" ] &&
+            [ -z "$(ip -6 route show table "$free" 2>/dev/null)" ] &&
+            { printf '%s\n' "$free"; return; }
+        free=$((free + 1))
+    done
+    warn "${iface}: no free routing table below 252"
+}
+
+# with strict (1) rp_filter the kernel revalidates all inbound packets
+# by looking up their sources as destinations
+#
+# inbound packets don't have a fwmark, so that lookup hits the tunnel table,
+# resolves the peer endpoint to the tunnel, doesn't match the interface the packet
+# actually arrived on, and the handshake reply is dropped
+#
+# src_valid_mark makes the lookup honor the mark, the conntrack puts it there
+# it remembers the mark on the flow on the way out and restores it on the way back in
+# prerouting mangle is prio -150 and routing comes after the hook chain, so
+# the mark is back before rp_filter gets to see that packet
+#
+# this is wg-quicks add_default sans its anti-spoofing preraw drop
+#
+# have i said this sucks enough yet
+mangle_up() {
+    if ! command -v nft >/dev/null 2>&1 ; then
+        # just a warning, changing rp_filter automatically
+        # without user interaction would be insane
+        [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null)" = 1 ] &&
+            warn "${iface}: no nft and rp_filter is strict, replies will be dropped." \
+            "set net.ipv4.conf.all.rp_filter=2"
+        return 0
+    fi
+
+    for family in ip ip6; do
+        run nft add table $family "ntab-${iface}"
+        run nft add chain $family "ntab-${iface}" premangle \
+            "{ type filter hook prerouting priority -150; }"
+        run nft add chain $family "ntab-${iface}" postmangle \
+            "{ type filter hook postrouting priority -150; }"
+        run nft add rule $family "ntab-${iface}" postmangle \
+            meta l4proto udp mark "$table" ct mark set mark # oh hi
+        run nft add rule $family "ntab-${iface}" premangle \
+            meta l4proto udp meta mark set ct mark
+    done
+    save nft 1
+}
+
+mangle_down() {
+    [ -f "${state}/nft" ] || return 0
+    for family in ip ip6; do
+        run nft delete table $family "ntab-${iface}"
+    done
+}
+
+# addresses and routes
+
+# ip can figure out v4 or v6 from the address itself so neither needs -4/-6
+
+add_addr() {
+    run ip addr add "$@" dev "$iface"
+}
+
+add_gateway() {
+    case $1 in
+        *:*) add_route ::/0 via "$@" ;;
+        *) add_route 0.0.0.0/0 via "$@" ;;
+    esac
+}
+
+# a route that names its own table gets to keep it, anything else goes in the wg_tables table
+add_route() {
+    case " $* " in
+        *" table "*) run ip route add "$@" dev "$iface" ;;
+        *) run ip route add "$@" ${table:+table "$table"} dev "$iface" ;;
+    esac
+}
+
+# up_entry FILE, bring up whatever FILE is describing
+# this is done in a subshell so that vars and exit codes failure=s and shit
+# don't leak into the next file
+up_entry() {
+    load "$1" || return
+    [ "$up_all" ] && [ "$noauto" ] && return 0
+
+    failed=0
+    table=
+    state=$run_dir/$iface
+
+    # already up from this file, nothing needs to happen
+    # up from another file (another profile for the same if) means
+    # that one goes down first, only one gets to own the name
+    if [ -f "${state}/file" ]; then
+        [ "$(cat "${state}/file")" = "$1" ] && return 0
+        (down_iface "$iface") || return
+    fi
+
+    set -f # no globbing from here on, lists get split into words
+    hook pre_up || return
+
+    # remember the owner before anything else so down is able to clean
+    # up after a half finished up
+    mkdir -p "$state" && save file "$1" || return
+
+    [ "$create" ] && {
+        run ip link add "$iface" ${parent:+link "$parent"} type $create
+        save created 1 # only links ntab created get deleted again
+    }
+
+    # link settings, mac generally needs to be changed while the link is down
+    [ "$mac" ] && run ip link set "$iface" address "$mac"
+    [ "$mtu" ] && run ip link set "$iface" mtu "$mtu"
+    [ "$master" ] && run ip link set "$iface" master "$master"
+    [ "$link_opts" ] && run ip link set "$iface" $link_opts
+    [ "$wg_conf$wg_key$wg_port$wg_peer" ] && wg_up
+
+    # before the link comes up so the router solicitation goes out
+    [ "$slaac" ] && set_proc "/proc/sys/net/ipv6/conf/${iface}/accept_ra" 1
+
+    [ "$down" ] || run ip link set "$iface" up
+
+    # associate before asking for a lease
+    [ "$wifi" ] && wifi_up
+
+    each add_addr "$addr"
+    if [ "$wg_table" ]; then table_up || return; fi
+    [ "$dhcp" ] && dhcp_up
+    each add_gateway "$gateway"
+    each add_route "$routes"
+
+    hook post_up
+    return "$failed"
+}
+
+# down_iface IFACE, take down an interface that ntab brought up
+# also a subshell for the same reasons as up_entry
+down_iface() {
+    owner=$(cat "${run_dir}/${1}/file" 2>/dev/null) || { warn "${1}: not up"; return 1; }
+
+    # the file is only loaded again for hooks, if the file changed
+    # or disappeared since then it won't stop the rest
+    load "$owner" || warn "${1}: hooks skipped"
+
+    failed=0
+    iface=$1
+    state=$run_dir/$iface
+    set -f
+
+    hook pre_down
+    [ -f "${state}/wpa.pid" ] && run kill "$(cat "${state}/wpa.pid")"
+    [ -f "${state}/dhcp" ] && dhcp_down
+    [ -f "${state}/table" ] && table_down
+    run ip addr flush dev "$iface"
+    run ip link set "$iface" down
+    [ -f "${state}/created" ] && run ip link del "$iface"
+    hook post_down
+
+    rm -rf "$state"
+    return "$failed"
+}
+
+# confs [-v], print every interface file in run order
+# run-parts style names only so package manager leftovers that may exist
+# (shit like file.new via bpm) don't get run as configs, -v shows
+# which were ignored
+confs() {
+    # the glob is sorted, so 10-* runs prior to 20-*, for example
+    for entry_file in "$conf_dir"/*; do
+        [ -e "$entry_file" ] || continue # empty dir, the glob remains literal
+        case ${entry_file##*/} in
+        *[![:alnum:]_-]*) [ "$1" ] && warn "ignored: $entry_file"; continue ;;
+        esac
+        printf '%s\n' "$entry_file"
+    done
+}
+
+# find_conf NAME, prints the file called NAME or NAME sans its number
+# so `ntab up eth0` finds 20-eth0
+find_conf() {
+    for entry_file in $(confs); do
+        case $1 in
+            "$entry_file" | "${entry_file##*/}" | "$(strip_prefix "${entry_file##*/}")")
+                printf '%s\n' "$entry_file"
+                return
+            ;;
+        esac
+    done
+    warn "no such file: $1"
+    return 1
+}
+
+# ifaces_up, every interface that's up, in reverse order of their files,
+# so down undoes things in the opposite order up did them
+ifaces_up() {
+    for state_file in "$run_dir"/*/file; do
+        [ -f "$state_file" ] || continue
+        state_dir=${state_file%/file}
+        printf '%s %s\n' "$(cat "$state_file")" "${state_dir##*/}"
+    done | sort -r | cut -d ' ' -f 2
+}
+
+# check the config dir and every parent up to /
+# if any users other than root could add/replace/rename file
+# anywhere in that path, sourcing them is not safe so refuse
+# to do anything with them
+check_dir=$conf_dir
+while :; do
+    is_trusted "${check_dir:-/}" || { warn "unsafe: ${check_dir:-/}"; exit 1; }
+    [ "$check_dir" ] || break # just checked /
+    check_dir=${check_dir%/*} # /etc/net.d -> /etc -> '' (checked as /)
+done
+
+action=$1
+[ "$action" ] && shift
+
+status=0
+case $action in
+    up)
+        # the state dir has a generated wpa_supplicant config, having the hashed
+        # psk is like the same shit as having the passphrase so it's root only too
+        (umask 077; mkdir -p "$run_dir") || exit
+
+        # nothing specifically given over argv means every file in order
+        [ $# = 0 ] && { up_all=1; set -- $(confs -v); }
+        for name; do
+            entry_file=$(find_conf "$name") || { status=1; continue; }
+            (up_entry "$entry_file") || { warn "failed: $entry_file"; status=1; }
+        done
+    ;;
+    down)
+        # nothing specific given like above
+        [ $# = 0 ] && set -- $(ifaces_up)
+        for iface; do
+            (down_iface "$iface") || { warn "failed: $iface"; status=1; }
+        done
+    ;;
+    *)
+        printf '%s\n' 'usage: ntab up|down [name ...]' >&2
+        exit 1
+    ;;
+esac
+
+# nonzero if anything got skipped or failed didn't work
+exit "$status"
